@@ -366,6 +366,8 @@
   .mems .pola{width:150px;flex:0 0 auto;opacity:1;transform:rotate(var(--tilt,0deg))}
   .mems .pola .ph{aspect-ratio:1/1}
 
+  #track{display:none}
+
   .audio-chip{
     position:fixed;left:50%;bottom:calc(84px + env(safe-area-inset-bottom));z-index:41;
     transform:translateX(-50%) translateY(10px) scale(.96);
@@ -571,6 +573,7 @@
 </div></div>
 
 <!-- المشغّل -->
+<audio id="track" preload="none" playsinline webkit-playsinline loop aria-hidden="true"></audio>
 <button class="audio-chip" id="audioChip" type="button">♪ دوس لتشغيل الأغنية</button>
 <div class="player" id="player">
   <div class="cover"></div>
@@ -624,6 +627,7 @@
   const CUSTOM_TRACK = 'song.mp3';
   const TRACK_TITLE = 'اللي بينا — عمرو دياب';
   const TRACK_VOLUME = 0.42;
+  const EL_VOLUME = 0.55;      /* مستوى عنصر الصوت الأساسي */
 
   const BIRTH = new Date(2010, 0, 1, 0, 0, 0);   /* ١ يناير ٢٠١٠ */
 
@@ -650,37 +654,131 @@
   /* ====== الموسيقى ================================================== */
   const Music = {
     started:false, muted:false, playing:false, mode:'none',
+    el:null, fadeT:null, userPaused:false, verifyT:null, elTimer:null,
     ctx:null, master:null, buffer:null, seg:0, nextStart:0, startAt:0, timer:null,
     loopStart:0.2, loopEnd:21.0, cross:1.6, live:[],
-    el:null, elTimer:null,
     dry:null, verb:null, synthTimer:null, step:0, nextTime:0,
 
-    start:function(){
+    /* ===== المشغّل الأساسي: عنصر <audio> — ده المسار اللي بيشتغل على آيفون ===== */
+    ensureEl:function(){
+      let a = this.el;
+      if (a) return a;
+      a = document.getElementById('track');
+      if (!a){
+        a = document.createElement('audio');
+        a.id = 'track';
+        document.body.appendChild(a);
+      }
+      a.setAttribute('playsinline','');
+      a.setAttribute('webkit-playsinline','');
+      try { a.playsInline = true; } catch(e){}
+      a.loop = true;
+      a.setAttribute('preload','none');      /* مفيش تحميل للملف قبل اللمسة */
+      a.volume = 0.02;
+      a.muted = false;
       const self = this;
-      if (this.started){
-        /* نداء متكرر: لو السياق موقوف نصحّيه ونعيد التحقق */
-        if (this.ctx && this.ctx.state === 'suspended' && this.ctx.resume){
-          try { this.ctx.resume(); } catch(e){}
+      a.addEventListener('error', function(){
+        if (self.mode !== 'element') return;
+        if (!a.getAttribute('src')) return;  /* لسه محمّلش حاجة */
+        self.startFallback();
+      });
+      this.el = a;
+      return a;
+    },
+
+    /* لازم تتنادى جوه اللمسة نفسها — play() متزامن */
+    start:function(){
+      if (this.mode === 'synth' || this.mode === 'buffer'){ this.resumeCtx(); return; }
+      const a = this.ensureEl();
+      if (!this.started){
+        this.started = true;
+        this.mode = 'element';
+        if (!a.getAttribute('src')){
+          a.setAttribute('preload','auto');
+          a.setAttribute('src', CUSTOM_TRACK);   /* أول تحميل — جوه اللمسة */
         }
-        if (this.mode === 'element' && this.el && this.el.paused){
-          const p2 = this.el.play(); if (p2 && p2.catch) p2.catch(function(){});
-        }
-        this.verify();
+        this.playing = true;
+        this.playEl();
         return;
       }
-      this.started = true;
-      const AC = window.AudioContext || window.webkitAudioContext;
-      if (AC){
-        const ctx = new AC();
-        this.ctx = ctx;
-        if (ctx.resume) { try { ctx.resume(); } catch(e){} }
+      if (a.paused && !this.userPaused){ this.playing = true; this.playEl(); }
+    },
+
+    playEl:function(){
+      const self = this, a = this.el;
+      if (!a) return;
+      let p = null;
+      try { p = a.play(); } catch(e){ p = null; }
+      if (p && p.then){
+        p.then(function(){
+          self.playing = true;
+          self.setChip(false);
+          self.fadeIn();
+        }).catch(function(err){
+          self.playing = false;
+          if (err && err.name === 'NotSupportedError'){ self.startFallback(); return; }
+          self.setChip(true);   /* اللمسة مش كفاية — الشيب يفضل ظاهر */
+        });
+      } else {
+        setTimeout(function(){
+          if (a.paused){ self.playing = false; self.setChip(true); }
+          else { self.playing = true; self.setChip(false); self.fadeIn(); }
+        }, 260);
+      }
+      this.verify();
+    },
+
+    fadeIn:function(){
+      const a = this.el;
+      if (!a || this.muted) return;
+      if (a.volume >= EL_VOLUME - 0.01) return;
+      this.rampTo(EL_VOLUME, 1400);
+    },
+
+    rampTo:function(target, ms){
+      const a = this.el, self = this;
+      if (!a) return;
+      if (this.fadeT){ clearInterval(this.fadeT); this.fadeT = null; }
+      const from = a.volume, t0 = Date.now(), dur = Math.max(120, ms || 1200);
+      this.fadeT = setInterval(function(){
+        const k = Math.min(1, (Date.now() - t0) / dur);
+        const e = k < 0.5 ? 2*k*k : 1 - Math.pow(-2*k + 2, 2)/2;
+        try { a.volume = Math.max(0, Math.min(1, from + (target - from)*e)); } catch(err){}
+        if (k >= 1){ clearInterval(self.fadeT); self.fadeT = null; }
+      }, 50);
+    },
+
+    resumeCtx:function(){
+      if (this.ctx && this.ctx.state === 'suspended' && this.ctx.resume){
+        try { this.ctx.resume(); } catch(e){}
+      }
+    },
+
+    /* ===== خطة الاحتياط: Web Audio، وبعدها السينث ===== */
+    startFallback:function(){
+      if (this.mode === 'buffer' || this.mode === 'synth') return;
+      if (this.el){
+        try { this.el.pause(); } catch(e){}
+        try { this.el.removeAttribute('src'); } catch(e){}
+      }
+      this.mode = 'none';
+      this.bufferPath();
+    },
+
+    bufferPath:function(){
+      const self = this;
+      if (!CUSTOM_TRACK){ this.startSynth(); return; }
+      let ctx = this.ctx;
+      if (!ctx){
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC){ this.startSynth(); return; }
+        ctx = new AC(); this.ctx = ctx;
         const master = ctx.createGain();
         master.gain.value = 0.0001;
         master.connect(ctx.destination);
         this.master = master;
       }
-      this.verify();
-      if (!CUSTOM_TRACK || !this.ctx){ this.startElement(); return; }
+      this.resumeCtx();
       fetch(CUSTOM_TRACK).then(function(r){
         if (!r.ok) throw new Error('status ' + r.status);
         return r.arrayBuffer();
@@ -692,7 +790,7 @@
       }).then(function(buf){
         if (!buf || !buf.duration) throw new Error('empty');
         self.startBuffer(buf);
-      }).catch(function(){ self.startElement(); });
+      }).catch(function(){ self.startSynth(); });
     },
 
     startBuffer:function(buf){
@@ -737,13 +835,15 @@
       const self = this;
       clearTimeout(this.verifyT);
       this.verifyT = setTimeout(function(){
-        if (!self.playing || self.muted){ self.setChip(false); return; }
+        if (self.muted){ self.setChip(false); return; }
         let ok = false;
-        if (self.mode === 'buffer' && self.ctx && self.buffer){
+        if (self.mode === 'element' && self.el){
+          ok = !self.el.paused && self.el.readyState >= 2 && self.el.currentTime > 0.12;
+          if (!ok && self.userPaused){ self.setChip(false); return; }
+        } else if (self.mode === 'buffer' && self.ctx && self.buffer){
           ok = self.ctx.state === 'running' && self.playing && self.live.length > 0 &&
                (self.ctx.currentTime - self.startAt) > 0.3;
-        } else if (self.mode === 'element' && self.el){
-          ok = !self.el.paused && !self.el.muted && self.el.currentTime > 0.12;
+          if (!ok && self.userPaused){ self.setChip(false); return; }
         } else if (self.mode === 'synth' && self.ctx){
           ok = self.ctx.state === 'running';
         }
@@ -752,23 +852,20 @@
     },
 
     recover:function(){
-      const self = this;
+      this.userPaused = false;
       this.setChip(false);
-      if (this.ctx && this.ctx.state !== 'running' && this.ctx.resume){
-        try { this.ctx.resume(); } catch(e){}
+      if (this.mode === 'element' && this.el){
+        this.playing = true;
+        this.playEl();
+        return;
       }
       if (this.mode === 'buffer' && this.ctx && this.buffer){
+        this.resumeCtx();
         this.stopLive();
         this.startBuffer(this.buffer);
         return;
       }
-      if (this.mode === 'element' && this.el){
-        this.el.muted = this.muted;
-        const p = this.el.play(); if (p && p.catch) p.catch(function(){ self.setChip(true); });
-        this.playing = true;
-        this.verify();
-        return;
-      }
+      if (this.mode === 'synth'){ this.resumeCtx(); this.playing = true; this.verify(); return; }
       this.started = false;
       this.mode = 'none';
       this.start();
@@ -801,6 +898,11 @@
     },
 
     level:function(v, secs){
+      if (this.mode === 'element' && this.el){
+        if (this.muted){ this.el.volume = 0; return; }
+        this.rampTo(Math.min(1, Math.max(v, EL_VOLUME)), (secs || 1.2) * 1000);
+        return;
+      }
       if (this.mode === 'buffer' && this.ctx && this.master){
         const now = this.ctx.currentTime;
         this.master.gain.cancelScheduledValues(now);
@@ -808,48 +910,25 @@
         this.master.gain.linearRampToValueAtTime(this.muted ? 0.0001 : v, now + (secs || 1.2));
         return;
       }
-      if (this.mode === 'element' && this.el){ this.el.volume = this.muted ? 0 : v; return; }
       if (this.ctx && this.master){
         this.master.gain.setTargetAtTime(this.muted ? 0.0001 : v, this.ctx.currentTime, 0.4);
       }
     },
 
-    startElement:function(){
-      if (this.mode === 'element' || this.mode === 'synth') return;
-      if (!CUSTOM_TRACK){ this.startSynth(); return; }
-      const self = this;
-      const a = new Audio();
-      this.el = a; this.mode = 'element'; this.playing = true;
-      a.preload = 'auto'; a.loop = false;
-      a.volume = this.muted ? 0 : TRACK_VOLUME * 0.55;
-      a.muted = this.muted;
-      let failed = false;
-      a.addEventListener('error', function(){ if (!failed){ failed = true; self.startSynth(); } });
-      a.addEventListener('loadedmetadata', function(){
-        const d = a.duration;
-        if (d && isFinite(d) && d > 4){ self.loopStart = 0.15; self.loopEnd = Math.max(4, d - 0.5); }
-      });
-      a.src = CUSTOM_TRACK;
-      const p = a.play();
-      if (p && p.catch) p.catch(function(){ self.setChip(true); });
-      this.verify();
-      this.elTimer = setInterval(function(){
-        if (!self.el || self.el.readyState < 2) return;
-        if (self.el.currentTime >= self.loopEnd - 0.2){
-          try { self.el.currentTime = self.loopStart; } catch(e){}
-        }
-      }, 180);
-    },
-
     toggle:function(){
+      if (this.mode === 'element' && this.el){
+        const a = this.el;
+        if (a.paused){
+          this.userPaused = false; this.playing = true; this.playEl();
+          return true;
+        }
+        this.userPaused = true; this.playing = false;
+        try { a.pause(); } catch(e){}
+        return false;
+      }
       if (this.mode === 'buffer' && this.ctx){
         if (this.playing){ this.ctx.suspend(); this.playing = false; }
         else { this.ctx.resume(); this.playing = true; }
-        return this.playing;
-      }
-      if (this.mode === 'element' && this.el){
-        if (this.el.paused){ this.el.play(); this.playing = true; }
-        else { this.el.pause(); this.playing = false; }
         return this.playing;
       }
       if (this.mode === 'synth' && this.ctx){
@@ -861,27 +940,31 @@
     },
 
     progress:function(){
+      if (this.mode === 'element' && this.el && this.el.duration){
+        return Math.min(1, this.el.currentTime / this.el.duration);
+      }
       if (this.mode === 'buffer' && this.ctx && this.buffer){
         const L = this.loopEnd - this.loopStart;
         const period = Math.max(4, L - this.cross);
         const t = Math.max(0, this.ctx.currentTime - this.startAt - 0.12);
         return Math.min(1, (t % period) / period);
       }
-      if (this.mode === 'element' && this.el && this.el.duration){
-        return Math.min(1, this.el.currentTime / this.el.duration);
-      }
       return 0;
     },
 
     setMuted:function(m){
       this.muted = !!m;
+      if (this.mode === 'element' && this.el){
+        if (this.muted){ this.el.volume = 0; }
+        else { this.rampTo(EL_VOLUME, 400); }
+        return;
+      }
       if (this.mode === 'buffer' && this.ctx && this.master){
         const now = this.ctx.currentTime;
         this.master.gain.cancelScheduledValues(now);
         this.master.gain.setTargetAtTime(this.muted ? 0.0001 : TRACK_VOLUME, now, 0.18);
         return;
       }
-      if (this.mode === 'element' && this.el){ this.el.muted = this.muted; return; }
       if (this.ctx && this.master){
         this.master.gain.setTargetAtTime(this.muted ? 0.0001 : 0.82, this.ctx.currentTime, 0.18);
       }
@@ -1336,29 +1419,72 @@
   });
 
   /* المشغّل */
+  function icoPlaying(on){
+    $('icoPlay').style.display = on ? 'none' : 'block';
+    $('icoPause').style.display = on ? 'block' : 'none';
+    $('playBtn').setAttribute('aria-label', on ? 'إيقاف' : 'تشغيل');
+  }
+  /* من الأول / التالي: أغنية واحدة بتلف على نفسها — الاتنين بيرجّعوا الأغنية من البداية */
+  function restartTrack(){
+    Music.userPaused = false;
+    Music.playing = true;
+    if (Music.mode === 'element' && Music.el){
+      try { Music.el.currentTime = 0; } catch(e){}
+      Music.setChip(false);
+      Music.playEl();
+      return true;
+    }
+    if (Music.mode === 'buffer' && Music.ctx && Music.buffer){
+      Music.stopLive();
+      Music.startBuffer(Music.buffer);
+      return true;
+    }
+    return false;
+  }
+
+  /* الزر الكبير: لو واقف بيشغّل، ولو شغّال بيوقف */
   $('playBtn').addEventListener('click', function(){
-    if (!Music.started || !Music.playing || (Music.ctx && Music.ctx.state !== 'running')){
-      Music.started ? Music.recover() : Music.start();
-      $('icoPlay').style.display = 'none';
-      $('icoPause').style.display = 'block';
+    if (!Music.started){
+      Music.userPaused = false;
+      Music.start();
+      icoPlaying(true);
       return;
     }
-    const playing = Music.toggle();
-    $('icoPlay').style.display = playing ? 'none' : 'block';
-    $('icoPause').style.display = playing ? 'block' : 'none';
-    this.setAttribute('aria-label', playing ? 'إيقاف' : 'تشغيل');
+    icoPlaying(Music.toggle());
   });
+  /* الشيب: بيرجّع التشغيل دايماً */
   $('audioChip').addEventListener('click', function(){
     Music.recover();
-    $('icoPlay').style.display = 'none';
-    $('icoPause').style.display = 'block';
+    icoPlaying(true);
   });
-  $('prevBtn').addEventListener('click', function(){ Music.setMuted(Music.muted); });
-  $('nextBtn').addEventListener('click', function(){ Music.setMuted(Music.muted); });
+  $('prevBtn').addEventListener('click', function(){
+    if (!restartTrack()) Music.start();
+    icoPlaying(true);
+  });
+  $('nextBtn').addEventListener('click', function(){
+    if (!restartTrack()) Music.start();
+    icoPlaying(true);
+  });
+  /* الأيقونة تتابع الحالة الحقيقية للصوت، مهما كان اللي شغّله */
+  let icoState = null;
+  function syncIco(){
+    let on = false;
+    if (Music.mode === 'element' && Music.el){ on = !Music.el.paused; }
+    else if (Music.mode === 'buffer' || Music.mode === 'synth'){ on = !!Music.playing; }
+    if (on !== icoState){ icoState = on; icoPlaying(on); }
+  }
   setInterval(function(){
     const p = Music.progress();
     $('pfill').style.width = (p*100).toFixed(1) + '%';
+    syncIco();
   }, 400);
+
+  /* اللمس على المشغّل نفسه يرجّع التشغيل */
+  $('player').addEventListener('click', function(e){
+    if (e.target && e.target.closest && e.target.closest('.pbtn')) return;
+    if (Music.started){ Music.recover(); } else { Music.start(); }
+    icoPlaying(true);
+  });
 
   /* من الأول */
   $('replayBtn').addEventListener('click', function(){
